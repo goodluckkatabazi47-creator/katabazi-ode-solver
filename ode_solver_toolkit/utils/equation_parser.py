@@ -17,6 +17,9 @@ FUNCTIONS = {
     "tanh": sp.tanh, "Abs": sp.Abs, "pi": sp.pi,
     "E": sp.E, "I": sp.I,
 }
+MAX_EXPRESSION_LENGTH = 512
+MAX_AST_NODES = 128
+MAX_NUMERIC_EXPONENT = 100
 
 
 def _insert_implicit_multiplication(text: str, allowed_symbols):
@@ -60,8 +63,11 @@ def _insert_implicit_multiplication(text: str, allowed_symbols):
 def _from_ast(node, symbols):
     if isinstance(node, ast.Expression):
         return _from_ast(node.body, symbols)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return sp.Integer(node.value) if isinstance(node.value, int) else sp.Float(node.value)
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        value = sp.Integer(node.value) if type(node.value) is int else sp.Float(node.value)
+        if value.is_finite is False:
+            raise ValueError("Numeric values must be finite.")
+        return value
     if isinstance(node, ast.Name):
         if node.id in symbols:
             return symbols[node.id]
@@ -70,6 +76,14 @@ def _from_ast(node, symbols):
         raise ValueError(f"Unsupported symbol '{node.id}'.")
     if isinstance(node, ast.BinOp):
         left, right = _from_ast(node.left, symbols), _from_ast(node.right, symbols)
+        if isinstance(node.op, ast.Pow) and right.is_number:
+            if right.is_real is not True or right.is_finite is not True:
+                raise ValueError("Numeric exponents must be finite real numbers.")
+            if right > MAX_NUMERIC_EXPONENT or right < -MAX_NUMERIC_EXPONENT:
+                raise ValueError(
+                    f"Numeric exponents must be between "
+                    f"-{MAX_NUMERIC_EXPONENT} and {MAX_NUMERIC_EXPONENT}."
+                )
         operators = {
             ast.Add: lambda: left + right,
             ast.Sub: lambda: left - right,
@@ -100,11 +114,21 @@ def parse_expression(text: str, allowed_symbols=None):
     """Parse a mathematical expression via a restricted AST, without eval."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("The mathematical expression cannot be empty.")
+    if len(text) > MAX_EXPRESSION_LENGTH:
+        raise ValueError(
+            f"Mathematical expressions cannot exceed {MAX_EXPRESSION_LENGTH} characters."
+        )
 
-    allowed_symbols = allowed_symbols or SYMBOLS
+    if allowed_symbols is None:
+        allowed_symbols = SYMBOLS
     try:
         normalized = _insert_implicit_multiplication(text.strip(), allowed_symbols)
         tree = ast.parse(normalized, mode="eval")
+        if sum(1 for _ in ast.walk(tree)) > MAX_AST_NODES:
+            raise ValueError(
+                f"Mathematical expressions cannot contain more than "
+                f"{MAX_AST_NODES} syntax elements."
+            )
         symbols = {name: sp.Symbol(name) for name in allowed_symbols}
         symbols.update({name: value for name, value in FUNCTIONS.items()
                         if name in ALLOWED_NAMES})
@@ -117,7 +141,23 @@ def parse_expression(text: str, allowed_symbols=None):
         raise ValueError(f"Invalid mathematical expression: {exc}") from exc
 
 
+def parse_constant(value, name="Value"):
+    """Parse a finite real numeric value without evaluating Python input."""
+    expression = parse_expression(str(value), allowed_symbols=())
+    if (
+        expression.is_number is not True
+        or expression.is_real is not True
+        or expression.is_finite is not True
+    ):
+        raise ValueError(f"{name} must be a finite real number.")
+    return expression
+
+
 def parse_first_order(text: str):
+    if not isinstance(text, str) or len(text) > MAX_EXPRESSION_LENGTH:
+        raise ValueError(
+            f"Equations must be text no longer than {MAX_EXPRESSION_LENGTH} characters."
+        )
     x = sp.Symbol("x")
     y = sp.Function("y")(x)
     cleaned = text.strip()

@@ -7,6 +7,16 @@ import streamlit as st
 import streamlit.components.v1 as components
 import sympy as sp
 
+from platform_security.admin_ui import render_admin_dashboard
+from platform_security.auth import (
+    current_user,
+    enforce_solver_quota,
+    record_graph_generation,
+    record_solver_success,
+    track_page_access,
+)
+from platform_security.config import PlatformConfigurationError, load_platform_config
+from platform_security.repository import PlatformRepository, PlatformServiceError
 from modules.first_order import solve_first_order
 from modules.second_order import solve_second_order
 from modules.laplace import laplace_assignment, general_laplace
@@ -15,7 +25,7 @@ from modules.numerical_methods import euler, rk4, maximum_absolute_error
 from modules.plotting import solution_plot, dynamics_plot
 from modules.verification import verify_initial_condition
 from modules.testing import run_test_cases
-from utils.equation_parser import parse_first_order
+from utils.equation_parser import parse_expression, parse_first_order
 from utils.input_validation import numeric, positive
 
 
@@ -30,6 +40,28 @@ appearance_control = components.declare_component(
     "ode_toolkit_appearance",
     path=str(Path(__file__).parent / "ui_components" / "appearance"),
 )
+
+
+@st.cache_resource
+def platform_repository(url, service_role_key):
+    return PlatformRepository(url, service_role_key)
+
+
+try:
+    platform_config = load_platform_config(st.secrets)
+except PlatformConfigurationError as exc:
+    st.error(str(exc))
+    st.stop()
+
+repository = platform_repository(
+    platform_config.supabase_url,
+    platform_config.supabase_service_role_key,
+)
+try:
+    current_account = current_user(repository, platform_config.super_admin_email)
+except PlatformServiceError as exc:
+    st.error(str(exc))
+    st.stop()
 
 st.markdown("""
 <style>
@@ -218,7 +250,8 @@ st.markdown(
 with st.sidebar:
     st.markdown("### ∫ ODE Solver Toolkit")
     st.caption("Differential Equations for Science and Engineering")
-    page = st.radio("Navigation", [
+    st.caption(f"Signed in as {current_account['email']}")
+    pages = [
         "1. First-Order Differential Equations",
         "2. Second-Order Differential Equations",
         "3. Practical Dynamics Models",
@@ -228,7 +261,10 @@ with st.sidebar:
         "7. Graph Plotting",
         "8. Test Cases",
         "9. About the Toolkit",
-    ])
+    ]
+    if current_account["role"] == "super_admin":
+        pages.append("Admin Dashboard")
+    page = st.radio("Navigation", pages)
     st.divider()
     if "ode_theme" not in st.session_state:
         st.session_state["ode_theme"] = "dark"
@@ -241,6 +277,23 @@ with st.sidebar:
     )
     if selected_theme in {"dark", "light"}:
         st.session_state["ode_theme"] = selected_theme
+    if st.button("Sign out", key="platform_sign_out"):
+        try:
+            repository.end_session(
+                current_account["id"],
+                st.session_state["platform_session_id"],
+            )
+        except PlatformServiceError as exc:
+            st.error(f"Sign-out activity could not be saved: {exc}")
+        st.logout()
+        st.stop()
+
+if page.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.")):
+    try:
+        track_page_access(repository, current_account, page)
+    except PlatformServiceError as exc:
+        st.error(str(exc))
+        st.stop()
 
 theme = st.session_state["ode_theme"]
 if theme == "dark":
@@ -257,7 +310,13 @@ def download_text(label, text):
     st.download_button(label, text, file_name="ode_solution.txt", mime="text/plain")
 
 
-if page.startswith("1."):
+if page == "Admin Dashboard":
+    try:
+        render_admin_dashboard(repository, current_account)
+    except PlatformServiceError as exc:
+        st.error(str(exc))
+
+elif page.startswith("1."):
     st.header("First-Order Differential Equations")
     st.caption("Use standard notation: implicit multiplication and ^ or ** are supported.")
     equation = st.text_input("Differential equation", "y' = y")
@@ -274,9 +333,11 @@ if page.startswith("1."):
         y0 = st.text_input("Initial y(x₀)", "1")
     if st.button("Solve first-order equation", type="primary"):
         try:
+            enforce_solver_quota(repository, current_account, "solve")
             x0n = numeric(x0, "Initial x0")
             y0n = numeric(y0, "Initial y(x0)")
             result = solve_first_order(equation, y0=y0n, x0=x0n)
+            record_solver_success(repository, current_account, page)
             st.subheader("Solution")
             st.latex(r"y' = " + sp.latex(result["rhs"]))
             st.markdown(f"**Equation type:** {result['type']}")
@@ -294,9 +355,14 @@ if page.startswith("1."):
             x = sp.Symbol("x")
             expr = result["particular"] if result["particular"] is not None else result["general"]
             st.subheader("Graph")
-            fig = solution_plot(expr, x_start=float(x0n)-1, x_end=float(x0n)+6,
-                                title="First-Order Solution")
+            fig = solution_plot(
+                expr,
+                x_start=float(x0n)-1,
+                x_end=float(x0n)+6,
+                title="First-Order Solution",
+            )
             st.pyplot(fig)
+            record_graph_generation(repository, current_account, page)
             download_text("Download solution", "\n".join([
                 f"Equation: {equation}",
                 f"Type: {result['type']}",
@@ -325,9 +391,11 @@ elif page.startswith("2."):
         yp0 = st.text_input("y'(0)", "0")
     if st.button("Solve second-order equation", type="primary"):
         try:
+            enforce_solver_quota(repository, current_account, "solve")
             result = solve_second_order(av, bv, cv, forcing,
                                         y0=numeric(y0, "y(0)"),
                                         yp0=numeric(yp0, "y'(0)"))
+            record_solver_success(repository, current_account, page)
             st.subheader("Characteristic Equation")
             st.latex(sp.latex(result["characteristic"]))
             st.markdown(f"**Root case:** {result['root_case']}")
@@ -345,6 +413,7 @@ elif page.startswith("2."):
             st.subheader("Graph")
             st.pyplot(solution_plot(result["particular"], 0, 6,
                                     "Second-Order Solution"))
+            record_graph_generation(repository, current_account, page)
             download_text("Download solution",
                           "\n".join([f"{s}" for s in result["steps"]] +
                                     [f"Particular solution: {result['particular']}"]))
@@ -370,6 +439,7 @@ elif page.startswith("3."):
             k = positive(c3.text_input("Cooling constant k", "0.2"), "Cooling constant")
             solve = st.button("Solve cooling model", type="primary")
             if solve:
+                enforce_solver_quota(repository, current_account, "solve")
                 result = cooling(T0, Tenv, k, t_end, h1, h2)
         elif model == "Rate of Mixtures":
             c1, c2, c3 = st.columns(3)
@@ -381,6 +451,7 @@ elif page.startswith("3."):
             volume0 = positive(c5.text_input("Initial volume", "100"), "Initial volume")
             solve = st.button("Solve mixture model", type="primary")
             if solve:
+                enforce_solver_quota(repository, current_account, "solve")
                 result = mixture(initial, cin, rin, rout, volume0, t_end, h1, h2)
         elif model == "Population Dynamics":
             c1, c2, c3 = st.columns(3)
@@ -389,6 +460,7 @@ elif page.startswith("3."):
             K = positive(c3.text_input("Carrying capacity K", "1000"), "Carrying capacity")
             solve = st.button("Solve population model", type="primary")
             if solve:
+                enforce_solver_quota(repository, current_account, "solve")
                 result = population(initial, r, K, t_end, h1, h2)
         else:
             c1, c2, c3 = st.columns(3)
@@ -401,10 +473,12 @@ elif page.startswith("3."):
             v0 = numeric(i2.text_input("Initial velocity y'(0)", "0"), "Initial velocity")
             solve = st.button("Solve vibration model", type="primary")
             if solve:
+                enforce_solver_quota(repository, current_account, "solve")
                 result = vibration(mass, damping, spring, force, y0, v0,
                                    t_end, h1, h2)
 
         if "solve" in locals() and solve:
+            record_solver_success(repository, current_account, page)
             st.subheader(result["name"])
             st.latex(sp.latex(result["ode"]))
             st.latex(r"y(t) = " + sp.latex(result["solution"]))
@@ -417,6 +491,7 @@ elif page.startswith("3."):
                 st.success("RK4 is generally more accurate because it uses a fourth-order weighted average of slopes.")
             st.subheader("Comparison Graph")
             st.pyplot(dynamics_plot(result))
+            record_graph_generation(repository, current_account, page)
             st.markdown("**Interpretation:** The analytical curve is the reference solution; RK4 closely follows it at both step sizes, while Euler may accumulate local and global truncation error.")
             download_text("Download dynamics results",
                           table.to_csv(index=False) + "\nAnalytical solution: " + str(result["solution"]))
@@ -428,26 +503,38 @@ elif page.startswith("4."):
     tab1, tab2 = st.tabs(["Assignment Equation", "General Laplace Solver"])
     with tab1:
         if st.button("Show complete Laplace solution", type="primary"):
-            result = laplace_assignment()
-            st.subheader("Laplace Transform of Each Term")
-            for term, expr in result["transforms"].items():
-                st.latex(r"\mathcal{L}\{" + term + r"\} = " + sp.latex(expr))
-            st.subheader("Transformed Equation")
-            st.latex(r"Y(s) = " + sp.latex(result["Y_s"]))
-            st.subheader("Partial Fractions")
-            st.latex(sp.latex(result["partial_fractions"]))
-            st.subheader("Inverse Laplace Transform")
-            st.latex(r"y(t) = " + sp.latex(result["y_t"]))
-            st.subheader("Verification")
-            st.write(f"Residual: `{sp.latex(result['residual'])}`")
-            st.success("The result satisfies the ODE and initial conditions."
-                       if result["verified"] else "The verification check did not pass.")
-            st.markdown("**Long-term behavior:** The exponential terms decay to zero, so y(t) approaches 1.")
-            st.subheader("Graph")
-            t = sp.Symbol("t")
-            x = sp.Symbol("x")
-            st.pyplot(solution_plot(result["y_t"].subs(t, x), 0, 6,
-                                    "Laplace Assignment Solution"))
+            try:
+                enforce_solver_quota(repository, current_account, "solve")
+                result = laplace_assignment()
+                record_solver_success(repository, current_account, page)
+                st.subheader("Laplace Transform of Each Term")
+                for term, expr in result["transforms"].items():
+                    st.latex(r"\mathcal{L}\{" + term + r"\} = " + sp.latex(expr))
+                st.subheader("Transformed Equation")
+                st.latex(r"Y(s) = " + sp.latex(result["Y_s"]))
+                st.subheader("Partial Fractions")
+                st.latex(sp.latex(result["partial_fractions"]))
+                st.subheader("Inverse Laplace Transform")
+                st.latex(r"y(t) = " + sp.latex(result["y_t"]))
+                st.subheader("Verification")
+                st.write(f"Residual: `{sp.latex(result['residual'])}`")
+                st.success(
+                    "The result satisfies the ODE and initial conditions."
+                    if result["verified"]
+                    else "The verification check did not pass."
+                )
+                st.markdown(
+                    "**Long-term behavior:** The exponential terms decay to zero, "
+                    "so y(t) approaches 1."
+                )
+                st.subheader("Graph")
+                t = sp.Symbol("t")
+                x = sp.Symbol("x")
+                st.pyplot(solution_plot(result["y_t"].subs(t, x), 0, 6,
+                                        "Laplace Assignment Solution"))
+                record_graph_generation(repository, current_account, page)
+            except Exception as exc:
+                show_error(exc)
     with tab2:
         g1, g2, g3 = st.columns(3)
         a = numeric(g1.text_input("Coefficient a", "1"), "Coefficient a")
@@ -459,7 +546,9 @@ elif page.startswith("4."):
         yp0 = numeric(i2.text_input("y'(0)", "0"), "y'(0)")
         if st.button("Solve general Laplace problem"):
             try:
+                enforce_solver_quota(repository, current_account, "solve")
                 Y_s, partial, y_t = general_laplace(forcing, y0, yp0, a, b, c)
+                record_solver_success(repository, current_account, page)
                 st.latex(r"Y(s) = " + sp.latex(Y_s))
                 st.latex(r"Y(s)\ \text{partial fractions} = " + sp.latex(partial))
                 st.latex(r"y(t) = " + sp.latex(y_t))
@@ -476,15 +565,14 @@ elif page.startswith("5."):
     h1 = positive(st.text_input("Euler/RK4 step size", "0.1"), "Step size")
     if st.button("Run custom Euler and RK4", type="primary"):
         try:
+            enforce_solver_quota(repository, current_account, "solve")
             x = sp.Symbol("x")
             y = sp.Symbol("y")
-            expr = sp.sympify(rhs_text.replace("^", "**"), locals={
-                "x": x, "y": y, "sin": sp.sin, "cos": sp.cos,
-                "exp": sp.exp, "sqrt": sp.sqrt
-            })
+            expr = parse_expression(rhs_text, ("x", "y"))
             f = lambda xx, yy: float(expr.subs({x: xx, y: yy}).evalf())
             ex, ey = euler(f, x0, y0, h1, x_end)
             rx, ry = rk4(f, x0, y0, h1, x_end)
+            record_solver_success(repository, current_account, page)
             try:
                 ode = sp.Eq(sp.diff(sp.Function("y")(x), x), expr)
                 general = sp.dsolve(ode, sp.Function("y")(x))
@@ -525,10 +613,9 @@ elif page.startswith("6."):
     derivative_order = st.selectbox("Derivative order", [0, 1])
     if st.button("Verify initial condition"):
         try:
+            enforce_solver_quota(repository, current_account, "verify")
             x = sp.Symbol("x")
-            solution = sp.sympify(sol_text, locals={"x": x, "exp": sp.exp,
-                                                     "sin": sp.sin, "cos": sp.cos,
-                                                     "sqrt": sp.sqrt})
+            solution = parse_expression(sol_text, ("x",))
             residual, passed = verify_initial_condition(
                 solution, x, y0, x0, derivative_order
             )
@@ -548,14 +635,12 @@ elif page.startswith("7."):
         st.error("End x must be greater than start x.")
     elif st.button("Plot solution", type="primary"):
         try:
+            enforce_solver_quota(repository, current_account, "graph")
             x = sp.Symbol("x")
             t = sp.Symbol("t")
-            expr = sp.sympify(expression, locals={
-                "x": x, "t": t, "sin": sp.sin, "cos": sp.cos,
-                "exp": sp.exp, "log": sp.log, "ln": sp.log,
-                "sqrt": sp.sqrt,
-            })
+            expr = parse_expression(expression, ("x", "t"))
             st.pyplot(solution_plot(expr, start, end, "Custom Solution Plot"))
+            record_graph_generation(repository, current_account, page)
         except Exception as exc:
             show_error(exc)
 
@@ -563,10 +648,14 @@ elif page.startswith("8."):
     st.header("Test Cases")
     st.write("Run built-in test cases and evaluate their status honestly.")
     if st.button("Run test cases", type="primary"):
-        cases = run_test_cases()
-        st.dataframe(pd.DataFrame(cases), use_container_width=True)
-        passed = sum(c["status"] == "Pass" for c in cases)
-        st.metric("Passed", f"{passed}/{len(cases)}")
+        try:
+            enforce_solver_quota(repository, current_account, "test_cases")
+            cases = run_test_cases()
+            st.dataframe(pd.DataFrame(cases), use_container_width=True)
+            passed = sum(c["status"] == "Pass" for c in cases)
+            st.metric("Passed", f"{passed}/{len(cases)}")
+        except Exception as exc:
+            show_error(exc)
 
 else:
     st.header("About the ODE Solver Toolkit")

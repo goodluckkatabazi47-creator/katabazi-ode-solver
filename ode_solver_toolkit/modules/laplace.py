@@ -1,5 +1,7 @@
 import sympy as sp
 
+from utils.equation_parser import parse_constant, parse_expression
+
 
 def laplace_assignment():
     t, s = sp.symbols("t s", positive=True)
@@ -47,9 +49,10 @@ def laplace_assignment():
 def general_laplace(forcing, y0=0, yp0=0, a=1, b=0, c=0):
     t, s = sp.symbols("t s")
     Y = sp.Symbol("Y")
-    forcing_expr = sp.sympify(forcing, locals={"t": t, "exp": sp.exp,
-                                               "sin": sp.sin, "cos": sp.cos,
-                                               "sqrt": sp.sqrt})
+    forcing_expr = parse_expression(str(forcing), ("t",))
+    a = parse_constant(a, "Coefficient a")
+    b = parse_constant(b, "Coefficient b")
+    c = parse_constant(c, "Coefficient c")
     if sp.simplify(a) == 0:
         raise ValueError("Coefficient a cannot be zero.")
     left = a*(s**2*Y-s*y0-yp0) + b*(s*Y-y0) + c*Y

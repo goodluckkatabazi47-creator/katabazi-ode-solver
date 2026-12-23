@@ -1,15 +1,18 @@
 import sympy as sp
 
+from utils.equation_parser import parse_constant, parse_expression
+
 
 def solve_second_order(a, b, c, forcing, y0=0, yp0=0):
     x = sp.Symbol("x")
     y = sp.Function("y")(x)
-    a, b, c = sp.sympify(a), sp.sympify(b), sp.sympify(c)
+    a = parse_constant(a, "Coefficient a")
+    b = parse_constant(b, "Coefficient b")
+    c = parse_constant(c, "Coefficient c")
     if sp.simplify(a) == 0:
         raise ValueError("Coefficient a cannot be zero for a second-order equation.")
 
-    forcing = sp.sympify(forcing, locals={"x": x, "sin": sp.sin, "cos": sp.cos,
-                                          "exp": sp.exp, "sqrt": sp.sqrt})
+    forcing = parse_expression(str(forcing), ("x",))
     ode = sp.Eq(a*y.diff(x, 2) + b*y.diff(x) + c*y, forcing)
     r = sp.Symbol("r")
     characteristic = sp.Eq(a*r**2 + b*r + c, 0)

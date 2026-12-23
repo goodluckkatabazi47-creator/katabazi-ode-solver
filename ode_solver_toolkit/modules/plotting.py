@@ -1,11 +1,14 @@
 import matplotlib.pyplot as plt
 import numpy as np
 
+from utils.equation_parser import parse_expression
+
 
 def solution_plot(solution_expr, x_start=0, x_end=6, title="ODE Solution"):
     import sympy as sp
     try:
-        solution_expr = sp.sympify(solution_expr)
+        if not isinstance(solution_expr, sp.Basic):
+            solution_expr = parse_expression(str(solution_expr), ("x", "t"))
         free_symbols = solution_expr.free_symbols
         named_variables = [
             symbol for symbol in free_symbols if symbol.name in {"x", "t"}

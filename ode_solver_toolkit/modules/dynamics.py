@@ -1,5 +1,7 @@
 import sympy as sp
 
+from utils.equation_parser import parse_expression
+
 
 def cooling(T0, Tenv, k, t_end, h1=0.1, h2=0.5):
     t = sp.Symbol("t")
@@ -48,8 +50,7 @@ def population(initial, growth_rate, carrying_capacity, t_end, h1=0.1, h2=0.5):
 def vibration(mass, damping, spring, external_force, y0, v0, t_end, h1=0.02, h2=0.1):
     t = sp.Symbol("t")
     y = sp.Function("y")(t)
-    force = sp.sympify(external_force, locals={"t": t, "sin": sp.sin, "cos": sp.cos,
-                                               "exp": sp.exp})
+    force = parse_expression(str(external_force), ("t",))
     ode = sp.Eq(mass*y.diff(t, 2) + damping*y.diff(t) + spring*y, force)
     try:
         solution = sp.simplify(sp.dsolve(
