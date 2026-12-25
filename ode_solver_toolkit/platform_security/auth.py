@@ -12,46 +12,35 @@ def _identity_value(identity, name, default=None):
     return getattr(identity, name, default)
 
 
+def _clear_pending_confirmation():
+    st.session_state.pop("pending_confirmation_email", None)
+
+
 def _render_auth_screen(auth_client):
+    _clear_pending_confirmation()
+
     st.title("Katabazi Cybertech")
     st.subheader("ODE Solver Toolkit")
     st.write("Create an account or sign in using your email address and password.")
 
-    pending_email = st.session_state.get("pending_confirmation_email")
-    if pending_email:
-        st.info(f"Enter the confirmation code sent to {pending_email}.")
-        with st.form("confirm_email_form"):
-            token = st.text_input("Email confirmation code", max_chars=12).strip()
-            verify = st.form_submit_button("Verify email", type="primary")
-        if verify:
-            if not token:
-                st.error("Enter the code from your email.")
-                st.stop()
-            try:
-                response = auth_client.auth.verify_otp({
-                    "email": pending_email,
-                    "token": token,
-                    "type": "signup",
-                })
-                session = _identity_value(response, "session")
-                access_token = _identity_value(session, "access_token") if session else None
-                if not access_token:
-                    st.error("Email verification did not create a sign-in session. Please sign in.")
-                    st.session_state.pop("pending_confirmation_email", None)
-                    st.stop()
-                st.session_state["supabase_access_token"] = access_token
-                st.session_state["supabase_refresh_token"] = _identity_value(session, "refresh_token")
-                st.session_state.pop("pending_confirmation_email", None)
-                st.rerun()
-            except Exception:
-                st.error("That confirmation code is invalid or expired. Request a new account confirmation email.")
-                st.stop()
-        st.stop()
+    notice = st.session_state.pop("auth_notice", None)
+    if notice:
+        st.success(notice)
 
-    mode = st.radio("Account", ["Sign in", "Create account"], horizontal=True)
+    modes = ["Sign in", "Create account"]
+    desired_mode = st.session_state.get("auth_mode", "Sign in")
+    default_index = modes.index(desired_mode) if desired_mode in modes else 0
+    mode = st.radio("Account", modes, index=default_index, horizontal=True)
+    st.session_state["auth_mode"] = mode
+
+    prefill_email = st.session_state.pop("auth_prefill_email", "")
 
     with st.form("email_password_auth"):
-        email = st.text_input("Email address", placeholder="you@example.com").strip().lower()
+        email = st.text_input(
+            "Email address",
+            value=prefill_email,
+            placeholder="you@example.com",
+        ).strip().lower()
         display_name = ""
         if mode == "Create account":
             display_name = st.text_input("Full name", max_chars=120).strip()
@@ -89,25 +78,45 @@ def _render_auth_screen(auth_client):
                 "options": {"data": {"full_name": display_name}},
             })
             session = _identity_value(response, "session")
-            if session and _identity_value(session, "access_token"):
-                st.session_state["supabase_access_token"] = _identity_value(session, "access_token")
+            access_token = _identity_value(session, "access_token") if session else None
+            if access_token:
+                st.session_state["supabase_access_token"] = access_token
                 st.session_state["supabase_refresh_token"] = _identity_value(session, "refresh_token")
+                st.session_state.pop("auth_mode", None)
                 st.rerun()
-            st.session_state["pending_confirmation_email"] = email
-            st.info("Account created. Enter the confirmation code sent to your email to finish registration.")
+
+            st.session_state["auth_mode"] = "Sign in"
+            st.session_state["auth_prefill_email"] = email
+            st.session_state["auth_notice"] = (
+                "Account created. Sign in with your email and password."
+            )
             st.rerun()
 
         response = auth_client.auth.sign_in_with_password({"email": email, "password": password})
         session = _identity_value(response, "session")
         access_token = _identity_value(session, "access_token") if session else None
         if not access_token:
-            st.error("Sign-in did not return an active session. Confirm your email address and try again.")
+            st.error("Sign-in did not return an active session. Check your credentials and try again.")
             st.stop()
         st.session_state["supabase_access_token"] = access_token
         st.session_state["supabase_refresh_token"] = _identity_value(session, "refresh_token")
+        st.session_state.pop("auth_mode", None)
         st.rerun()
-    except Exception:
-        st.error("Authentication failed. Check your email, password, and Supabase Auth email settings.")
+    except Exception as exc:
+        msg = str(exc).lower()
+        if mode == "Create account" and (
+            "already registered" in msg
+            or "already exists" in msg
+            or "repeated signup" in msg
+            or "user already" in msg
+        ):
+            st.session_state["auth_mode"] = "Sign in"
+            st.session_state["auth_prefill_email"] = email
+            st.session_state["auth_notice"] = (
+                "This email already has an account. Sign in with your password."
+            )
+            st.rerun()
+        st.error(f"Authentication failed: {exc}")
         st.stop()
 
 
@@ -122,6 +131,10 @@ def sign_out(repository, user):
         "platform_session_user_id",
         "platform_visit_recorded",
         "platform_last_page",
+        "pending_confirmation_email",
+        "auth_mode",
+        "auth_prefill_email",
+        "auth_notice",
     ):
         st.session_state.pop(key, None)
 
@@ -142,11 +155,10 @@ def current_user(repository, auth_client, super_admin_email):
 
     auth_user_id = _identity_value(identity, "id")
     email = _identity_value(identity, "email")
-    email_confirmed = _identity_value(identity, "email_confirmed_at")
     metadata = _identity_value(identity, "user_metadata", {}) or {}
     display_name = metadata.get("full_name", "") if isinstance(metadata, dict) else ""
-    if not auth_user_id or not email or not email_confirmed:
-        st.error("A confirmed Supabase email account is required.")
+    if not auth_user_id or not email:
+        st.error("A valid Supabase email account is required.")
         st.stop()
 
     user = repository.register_auth_identity(
